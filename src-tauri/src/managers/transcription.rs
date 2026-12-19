@@ -39,6 +39,7 @@ mod chunked;
 mod job;
 mod live;
 pub mod policy;
+mod script;
 
 pub use job::ChunkControl;
 
@@ -1206,9 +1207,38 @@ impl TranscriptionManager {
     }
 
     /// One batch run of a transcription that began at `mark`, so a cancel
-    /// since then stops it. Keeps the idle watcher from unloading the model
-    /// between the runs of a chunked transcription.
+    /// since then stops it. Text in the wrong alphabet for the language is
+    /// decoded once more with silence around the audio; the first result
+    /// stands if that doesn't help, as the speech may really be in another
+    /// language.
     fn run_batch(
+        &self,
+        mark: CancelMark,
+        pcm: Vec<f32>,
+        run_options: &RunOptions,
+        active_model: &str,
+    ) -> Result<Transcript, EngineError> {
+        if !script::expects_latin(run_options) {
+            return self.run_once(mark, pcm, run_options, active_model);
+        }
+        let first = self.run_once(mark, pcm.clone(), run_options, active_model)?;
+        if !script::has_cyrillic_or_greek_word(&first.text) {
+            return Ok(first);
+        }
+        let retry = self.run_once(mark, script::padded(&pcm), run_options, active_model)?;
+        let fixed =
+            !retry.text.trim().is_empty() && !script::has_cyrillic_or_greek_word(&retry.text);
+        info!(
+            "Text came out in the wrong alphabet for {:?}; decoding again {}",
+            run_options.language,
+            if fixed { "fixed it" } else { "didn't help" }
+        );
+        Ok(if fixed { retry } else { first })
+    }
+
+    /// A single model run. Keeps the idle watcher from unloading the model
+    /// between the runs of a chunked transcription.
+    fn run_once(
         &self,
         mark: CancelMark,
         pcm: Vec<f32>,
